@@ -49,6 +49,7 @@ Edit `~/.config/autobackup/config.json`:
 - `time_value` - Time to trigger backup (e.g., "19" for 7 PM when `time_format` is `%H`)
 - `sleep` - Seconds to wait after backup before next check
 - `keep_copies` - Number of backup versions to keep (old backups auto-deleted)
+- `min_free_gb` - Optional. Before a backup, delete the oldest ones until this much space is free (never the newest)
 
 **Note:** `~` expands to home directory. All paths are expanded automatically.
 
@@ -115,6 +116,12 @@ tail -f ~/.local/share/autobackup/autobackup.log
 - When `time_format` matches `time_value`, backup runs
 - After backup, sleeps for `sleep` seconds before resuming checks
 - Automatically maintains `keep_copies` most recent backups
+
+**Incremental backups:**
+- Files unchanged since the previous backup (same size and modification time) are hard-linked instead of copied
+- Every backup folder is complete and can be browsed or restored by copying files out
+- Don't edit files inside a backup folder: unchanged files are shared between backups
+- The destination must support hard links (ext4, NTFS); otherwise files are copied in full
 
 **One-time Mode:**
 - Set `repeat: false` in config

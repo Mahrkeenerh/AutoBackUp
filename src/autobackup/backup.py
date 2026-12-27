@@ -1,5 +1,6 @@
 """Core backup functionality for AutoBackUp."""
 
+import errno
 import os
 import shutil
 import datetime
@@ -136,31 +137,101 @@ def validate_config(config: Dict) -> List[str]:
     elif not isinstance(config['keep_copies'], int) or config['keep_copies'] < 1:
         errors.append("'keep_copies' must be an integer >= 1")
 
+    # Check min_free_gb (optional)
+    min_free = config.get('min_free_gb', 0)
+    if isinstance(min_free, bool) or not isinstance(min_free, (int, float)) or min_free < 0:
+        errors.append("'min_free_gb' must be a number >= 0")
+
     return errors
 
 
-def cleanup_old_backups(destination_dir: Path, keep_copies: int):
-    """Remove old backups, keeping only the most recent keep_copies."""
+PARTIAL_PREFIX = ".partial-"
+
+
+def list_backups(destination_dir: Path) -> List[Path]:
+    """Return the finished backups, oldest first."""
     if not destination_dir.exists():
-        return
+        return []
+    backups = [item for item in destination_dir.iterdir()
+               if item.is_dir() and not item.name.startswith(PARTIAL_PREFIX)]
+    return sorted(backups, key=lambda item: item.stat().st_mtime)
 
-    # Get all subdirectories with their modification times
-    backups = []
-    for item in destination_dir.iterdir():
-        if item.is_dir():
-            backups.append((item, item.stat().st_mtime))
 
-    # Sort by modification time (oldest first)
-    backups.sort(key=lambda x: x[1])
+def remove_backup(path: Path, reason: str) -> bool:
+    """Delete one backup folder. Files shared with other backups survive there."""
+    logger.info(f"Removing {reason}: {path}")
+    try:
+        shutil.rmtree(path)
+        return True
+    except Exception as e:
+        logger.error(f"Failed to remove {path}: {e}")
+        return False
 
-    # Remove oldest backups
-    while len(backups) >= keep_copies:
-        old_backup = backups.pop(0)[0]
-        logger.info(f"Removing old backup: {old_backup}")
+
+def cleanup_old_backups(destination_dir: Path, keep_copies: int):
+    """Remove the oldest backups, keeping the newest keep_copies."""
+    for old_backup in list_backups(destination_dir)[:-keep_copies]:
+        remove_backup(old_backup, "old backup")
+
+
+def free_space(destination_dir: Path, min_free_gb: float):
+    """Remove the oldest backups until min_free_gb is free. Never removes the newest."""
+    backups = list_backups(destination_dir)
+    while len(backups) > 1 and shutil.disk_usage(destination_dir).free < min_free_gb * 1e9:
+        if not remove_backup(backups.pop(0), f"old backup (under {min_free_gb} GB free)"):
+            break
+
+
+class IncrementalCopier:
+    """
+    copy_function for shutil.copytree. A file whose size and modification time
+    match the previous backup is hard-linked to it; anything else is copied.
+    """
+
+    def __init__(self, source: Path, destination: Path, previous: Optional[Path]):
+        self.source = str(source)
+        self.destination = str(destination)
+        self.previous = str(previous) if previous else None
+        self.linked = self.copied = self.copied_bytes = 0
+
+    def __call__(self, src, dst):
+        before = os.stat(src)
+        if self.previous and self._link(before, dst):
+            self.linked += 1
+            return dst
         try:
-            shutil.rmtree(old_backup)
-        except Exception as e:
-            logger.error(f"Failed to remove old backup {old_backup}: {e}")
+            shutil.copyfile(src, dst)
+            shutil.copystat(src, dst)
+        except OSError as e:
+            if e.errno == errno.ENOSPC:
+                # Not an OSError, so copytree stops instead of failing file by file
+                raise BackupError("No space left on the backup drive")
+            # Don't leave a truncated file behind for the next backup to link to
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            raise
+        # Use the time from before the copy: if the file changed meanwhile, the
+        # next backup sees a mismatch and copies it again.
+        os.utime(dst, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.copied += 1
+        self.copied_bytes += before.st_size
+        return dst
+
+    def _link(self, current, dst) -> bool:
+        old = self.previous + dst[len(self.destination):]
+        try:
+            old_stat = os.lstat(old)
+            if (not stat.S_ISREG(old_stat.st_mode)
+                    or old_stat.st_size != current.st_size
+                    # NTFS stores times in 100 ns steps
+                    or abs(old_stat.st_mtime_ns - current.st_mtime_ns) >= 1000):
+                return False
+            os.link(old, dst)
+            return True
+        except OSError:
+            return False  # not in the previous backup, or can't be linked: copy it
 
 
 def create_listing_file(destination: Path, list_paths: List[str]):
@@ -207,20 +278,32 @@ def perform_backup(config: Dict) -> bool:
 
     # Create timestamped backup directory
     timestamp = datetime.datetime.now().strftime(dest_format)
-    destination = destination_raw / timestamp
+    final_destination = destination_raw / timestamp
+    # Built under a temporary name, so an interrupted run never looks finished
+    destination = destination_raw / (PARTIAL_PREFIX + timestamp)
 
     # Check for duplicate (same timestamp)
-    if destination.exists():
-        msg = f"Backup already exists: {destination}"
+    if final_destination.exists():
+        msg = f"Backup already exists: {final_destination}"
         logger.warning(msg)
         notify("Backup Already Exists", msg)
         return False
 
-    logger.info(f"Starting backup to {destination}")
+    logger.info(f"Starting backup to {final_destination}")
     notify("AutoBackup", "Starting backup...")
 
-    # Cleanup old backups first
-    cleanup_old_backups(destination_raw, keep_copies)
+    # Clear leftovers of interrupted runs, then make room if needed
+    for leftover in destination_raw.glob(PARTIAL_PREFIX + "*"):
+        remove_backup(leftover, "unfinished backup")
+    if destination.exists():
+        notify("Backup Error", f"Can't remove {destination}")
+        return False
+    free_space(destination_raw, config.get('min_free_gb', 0))
+
+    backups = list_backups(destination_raw)
+    previous = backups[-1] if backups else None
+    logger.info(f"Linking unchanged files to: {previous}" if previous
+                else "No previous backup, copying everything")
 
     # Create backup directory
     try:
@@ -301,27 +384,13 @@ def perform_backup(config: Dict) -> bool:
 
         return ignored
 
-    # Custom error handler for copytree to skip problematic files
-    def handle_copy_error(src, dst, exc_info):
-        """Handle copy errors by logging and continuing."""
-        exc_type, exc_value, exc_traceback = exc_info
-        error_msg = str(exc_value)
-
-        # Check if it's a special file error (socket, device, etc.) - just log as info
-        if "No such device or address" in error_msg or "Socket" in error_msg:
-            logger.info(f"Skipping special file: {src} ({error_msg})")
-        # Permission denied errors
-        elif "Permission denied" in error_msg:
-            logger.warning(f"Permission denied, skipping: {src}")
-        else:
-            # Other errors - log as warning
-            logger.warning(f"Failed to copy {src}: {error_msg}")
-
     # Copy source directories
     errors = []
     for source in sources:
         source_path = Path(source).expanduser()
         dest_path = destination / source_path.name
+        copier = IncrementalCopier(
+            source_path, dest_path, previous / source_path.name if previous else None)
 
         try:
             logger.info(f"Copying {source_path} -> {dest_path}")
@@ -329,15 +398,16 @@ def perform_backup(config: Dict) -> bool:
                 source_path,
                 dest_path,
                 ignore=ignore_function,
+                copy_function=copier,
                 symlinks=True,  # Copy symlinks as symlinks, don't follow them
                 ignore_dangling_symlinks=True,  # Ignore broken symlinks
                 dirs_exist_ok=True
             )
         except shutil.Error as e:
             # shutil.Error contains list of (src, dst, error) tuples
-            # Use our custom error handler to process each error
             permission_errors = 0
             special_file_errors = 0
+            vanished = 0
             other_errors = 0
 
             for src, dst, error in e.args[0]:
@@ -349,6 +419,8 @@ def perform_backup(config: Dict) -> bool:
                     special_file_errors += 1
                     if special_file_errors <= 3:  # Only log first 3
                         logger.info(f"Skipped special file: {src}")
+                elif "[Errno 2]" in str(error) and not os.path.lexists(src):
+                    vanished += 1  # deleted while the backup was running
                 else:
                     other_errors += 1
                     if other_errors <= 3:  # Only log first 3
@@ -360,25 +432,42 @@ def perform_backup(config: Dict) -> bool:
                 summary.append(f"{permission_errors} permission denied")
             if special_file_errors > 0:
                 summary.append(f"{special_file_errors} special files skipped")
+            if vanished > 0:
+                summary.append(f"{vanished} deleted during backup")
             if other_errors > 0:
                 summary.append(f"{other_errors} other errors")
                 errors.append(f"Failed to copy some files in {source}")
 
             if summary:
                 logger.info(f"Copy of {source} completed with: {', '.join(summary)}")
+        except BackupError as e:
+            logger.error(f"Backup stopped: {e}")
+            notify("Backup Error", str(e))
+            remove_backup(destination, "unfinished backup")
+            return False
         except Exception as e:
             # Unexpected errors
             error_str = str(e)
             if len(error_str) > 500:
                 error_str = error_str[:500] + "..."
             logger.error(f"Unexpected error copying {source}: {error_str}")
-            errors.append(f"Failed to copy {source}")
+            notify("Backup Error", f"Failed to copy {source}")
+            remove_backup(destination, "unfinished backup")
+            return False
 
-    # Report results
+        logger.info(f"{source}: {copier.linked} files unchanged, "
+                    f"{copier.copied} copied ({copier.copied_bytes / 1e9:.2f} GB)")
+
+    # Flush to disk before the backup counts as finished
+    os.sync()
+    destination.rename(final_destination)
+
+    # Report results. Old backups are only rotated out after a clean run.
     if errors:
         notify("Backup Completed with Errors", f"{len(errors)} errors occurred")
         return False
     else:
+        cleanup_old_backups(destination_raw, keep_copies)
         logger.info("Backup completed successfully")
         notify("AutoBackup", "Backup completed successfully!")
         return True
