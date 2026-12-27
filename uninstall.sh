@@ -22,12 +22,12 @@ systemctl --user disable autobackup.service 2>/dev/null || true
 systemctl --user disable autobackup.timer 2>/dev/null || true
 echo "  Services stopped and disabled"
 
-# Remove systemd symlinks
-echo "[2/4] Removing systemd symlinks..."
+# Remove systemd unit files
+echo "[2/4] Removing systemd unit files..."
 rm -f "$HOME/.config/systemd/user/autobackup.service"
 rm -f "$HOME/.config/systemd/user/autobackup.timer"
 systemctl --user daemon-reload
-echo "  Systemd symlinks removed"
+echo "  Systemd unit files removed"
 
 # Remove command-line shortcut
 echo "[3/4] Removing command-line shortcut..."

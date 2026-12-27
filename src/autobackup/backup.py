@@ -262,7 +262,9 @@ def perform_backup(config: Dict) -> bool:
             # Logs
             "*.log",
             # Special files that can't be copied
-            "*Socket", "*Lock", "*Cookie", "*.pipe"
+            "*Socket", "*Lock", "*Cookie", "*.pipe",
+            # Transient/temporary files that disappear during backup
+            "*.backup.*", "*.tmp", "*~"
         )
         ignored.update(pattern_ignore(directory, names))
 

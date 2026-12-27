@@ -82,13 +82,13 @@ EOF
     echo "  Created config at $CONFIG_FILE"
 fi
 
-# Symlink systemd service files (not copy!)
-echo "[5/6] Installing systemd service (symlinks)..."
+# Copy systemd service files
+echo "[5/6] Installing systemd service..."
 mkdir -p "$HOME/.config/systemd/user"
-ln -sf "$SCRIPT_DIR/systemd/autobackup.service" "$HOME/.config/systemd/user/"
-ln -sf "$SCRIPT_DIR/systemd/autobackup.timer" "$HOME/.config/systemd/user/"
+cp "$SCRIPT_DIR/systemd/autobackup.service" "$HOME/.config/systemd/user/"
+cp "$SCRIPT_DIR/systemd/autobackup.timer" "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
-echo "  Systemd services symlinked"
+echo "  Systemd services installed"
 
 # Create CLI wrapper script
 echo "[6/6] Creating command-line shortcut..."
